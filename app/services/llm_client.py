@@ -12,12 +12,14 @@ class LLMClient:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def enabled(self, provider: str = "openai") -> bool:
+    def enabled(self, provider: str = "openai", access_tier: str = "standard") -> bool:
         provider_kind = self.provider_kind(provider)
         if self.settings.llm_mock_mode:
             return False
         if provider_kind == "anthropic":
             return self._openrouter_enabled()
+        if self._uses_vip_chat_completions(access_tier):
+            return True
         if provider_kind == "azure":
             return self._azure_enabled()
         if provider_kind == "openai":
@@ -25,13 +27,16 @@ class LLMClient:
         return self._azure_enabled() or self._openai_enabled()
 
     def complete(self, prompt: str, *, expect_json: bool = False, access_tier: str = "standard", provider: str = "openai") -> str:
-        if not self.enabled(provider):
+        if not self.enabled(provider, access_tier):
             raise RuntimeError("LLM client is disabled. Configure the corresponding API key or use mock mode.")
 
         provider_kind = self.provider_kind(provider)
 
         if provider_kind == "anthropic":
             return self._complete_with_openrouter(prompt, expect_json=expect_json, access_tier=access_tier)
+
+        if self._uses_vip_chat_completions(access_tier):
+            return self._complete_with_chat_completions(prompt, expect_json=expect_json, use_vip_gateway=True)
 
         if provider_kind == "azure":
             return self._complete_with_azure_responses(prompt, expect_json=expect_json, access_tier=access_tier)
@@ -45,6 +50,8 @@ class LLMClient:
         provider_kind = self.provider_kind(provider)
         if provider_kind == "anthropic":
             return f"openrouter:{self._openrouter_model_for_tier(access_tier)}"
+        if self._uses_vip_chat_completions(access_tier):
+            return f"openai:chat-completions:{self._model_for_tier(access_tier)}"
         if provider_kind == "azure":
             return f"azure:{self._model_for_tier(access_tier)}"
         if provider_kind == "openai":
@@ -68,6 +75,12 @@ class LLMClient:
 
     def _azure_enabled(self) -> bool:
         return bool(self.settings.azure_openai_api_key and self.settings.azure_openai_responses_url)
+
+    def _uses_vip_chat_completions(self, access_tier: str) -> bool:
+        return (
+            (access_tier or "").strip().lower() == "vip"
+            and bool(self.settings.azure_openai_vip_api_key and self.settings.azure_openai_vip_base_url)
+        )
 
     def _openai_enabled(self) -> bool:
         return bool(self.settings.openai_api_key)
@@ -154,30 +167,40 @@ class LLMClient:
             raise RuntimeError("No response text returned from Azure Responses API.")
         return text
 
-    def _complete_with_chat_completions(self, prompt: str, *, expect_json: bool) -> str:
+    def _complete_with_chat_completions(
+        self, prompt: str, *, expect_json: bool, use_vip_gateway: bool = False
+    ) -> str:
+        base_url = self.settings.openai_base_url
+        api_key = self.settings.openai_api_key
+        payload: dict[str, Any] = {
+            "model": self.settings.openai_model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are a precise writing assistant. Follow formatting rules exactly.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+        if use_vip_gateway:
+            base_url = self.settings.azure_openai_vip_base_url
+            api_key = self.settings.azure_openai_vip_api_key
+            payload["model"] = self._model_for_tier("vip")
+        else:
+            payload["temperature"] = 0.7
+            payload["response_format"] = {"type": "json_object"} if expect_json else None
+
         response = requests.post(
-            f"{self.settings.openai_base_url}/chat/completions",
+            f"{base_url}/chat/completions",
             headers={
-                "Authorization": f"Bearer {self.settings.openai_api_key}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
-            json={
-                "model": self.settings.openai_model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": "You are a precise writing assistant. Follow formatting rules exactly.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                "temperature": 0.7,
-                "response_format": {"type": "json_object"} if expect_json else None,
-            },
+            json=payload,
             timeout=self.settings.openai_request_timeout,
         )
         response.raise_for_status()
-        payload: dict[str, Any] = response.json()
-        choices = payload.get("choices") or []
+        choices = response.json().get("choices") or []
         if not choices:
             raise RuntimeError("No completion choices returned.")
         return choices[0]["message"]["content"]
